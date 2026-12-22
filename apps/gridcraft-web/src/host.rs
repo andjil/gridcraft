@@ -26,13 +26,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use craft_web_host::web::{FileData, Host, Message};
+use craft_web_host::web::{FileData, Message};
 use craft_web_host::{Mode, Outgoing, file_name, message_type};
 use gridcraft_ui_egui::{Inbox, Services, SheetApp};
 use wasm_bindgen::JsValue;
 
 use crate::host_save::{SaveMessage, sync_saved};
 use crate::hostmode::open_name;
+use crate::xrm_host::{Inbound, Link}; // xrm
 
 /// The app id in the host messages (`gridcraft:ready`).
 const APP: &str = "gridcraft";
@@ -45,7 +46,7 @@ const MAX_AUTHOR_CHARS: usize = 200;
 
 #[derive(Clone)]
 pub struct Bridge {
-    host: Rc<Host>,
+    host: Rc<Link>, // xrm: the crate's `Host`, or the xrm frame transport (`xrm_host`)
     save_target: Rc<SaveTarget>,
     /// Names of the files handed to the host since the last frame.
     saved: Rc<RefCell<Vec<String>>>,
@@ -56,14 +57,14 @@ impl Bridge {
     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
     /// with downloads), or a parent on another origin.
     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
-        let host = Host::connect(APP, canvas)?;
+        let host = Link::connect(APP, canvas)?; // xrm
         let save_target = match host.mode() {
             Mode::Parent => {
                 // Host::connect already admitted only a same-origin parent. Keep that origin
                 // as the postMessage target so later navigation can't receive workbook bytes.
                 let window = web_sys::window()?;
                 let parent = window.parent().ok().flatten()?;
-                let origin = window.location().origin().ok()?;
+                let origin = crate::xrm_host::target_origin(&window)?; // xrm: "*" from an opaque (sandboxed) origin
                 SaveTarget::Parent { parent, origin }
             }
             Mode::Page => SaveTarget::Page(canvas.clone()),
@@ -74,6 +75,10 @@ impl Bridge {
     /// Send saved and exported files to the host instead of downloading them, and hear files
     /// from it.
     pub fn connect(&self, services: &mut Services, inbox: Inbox, ctx: egui::Context) {
+        self.host.set_wake({
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        }); // xrm
         self.listen(inbox, ctx);
         let bridge = self.clone();
         services.download = Some(Box::new(move |name: &str, bytes: &[u8]| {
@@ -103,6 +108,7 @@ impl Bridge {
     /// name it was saved as, and the host hears when unsaved changes appear or go away (the
     /// crate does not repeat a state it already reported).
     pub fn sync(&self, app: &mut SheetApp) {
+        self.run_inbound(app); // xrm: the parent's commands and save confirmations, on the UI thread
         let saved = std::mem::take(&mut *self.saved.borrow_mut());
         sync_saved(&saved, app);
         self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
@@ -170,4 +176,69 @@ fn deliver_open(inbox: &Inbox, ctx: &egui::Context, name: &str, data: &FileData)
     }
     inbox.lock().unwrap_or_else(|e| e.into_inner()).push((open_name(name), array.to_vec()));
     ctx.request_repaint();
+}
+
+// ── xrm host extension ───────────────────────────────────────────────────────────────────────
+// Everything below is the xrm fork's addition, kept apart from the upstream bridge above so that
+// upstream changes rebase cleanly; the transport is in `xrm_host.rs`. The same section, with its
+// app's prefix, lives in wordcraft-web and deckcraft-web; the protocol is documented in the xrm
+// repo (docs/craft-host-protocol.md).
+
+impl Bridge {
+    /// The parent's messages since the last frame: commands run against the app and are answered;
+    /// a failed store makes the workbook unsaved again.
+    fn run_inbound(&self, app: &mut SheetApp) {
+        for message in self.host.take_inbound() {
+            match message {
+                Inbound::Command { id, command, params } => {
+                    let result = self.run_command(app, &command, params);
+                    self.host.post_result(&id, result);
+                }
+                Inbound::Saved { name } => log::debug!("the page stored {name}"),
+                Inbound::SaveFailed { name, error } => {
+                    log::error!("the page couldn't store {name}: {error}");
+                    // The workbook was counted as saved when it was handed over (`sync`); a fresh
+                    // copy as the saved state makes it dirty again without touching its content.
+                    if let Some(doc) = app.session.active_mut() {
+                        doc.saved = std::sync::Arc::new((*doc.wb).clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// `host.*` commands are the bridge's own; anything else is one of GridCraft's commands
+    /// (`crates/engine/src/cmd/*`, the UI commands), as the control channel runs them.
+    fn run_command(&self, app: &mut SheetApp, command: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        match command {
+            "host.save" => self.save_active(app, &params),
+            "host.state" => Ok(serde_json::json!({
+                "dirty": app.session.documents().iter().any(|d| d.is_dirty()),
+                "title": app.session.active().map(|d| d.display_title()),
+                "protocol": crate::xrm_host::PROTOCOL,
+            })),
+            other => app.run(other, params),
+        }
+    }
+
+    /// Hand the active workbook to the parent as a file (`params.format`: xlsx by default), as
+    /// Save would, so the parent can store it on its own schedule (autosave).
+    fn save_active(&self, app: &mut SheetApp, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let format = params.get("format").and_then(serde_json::Value::as_str).unwrap_or("xlsx");
+        let r = app.run("file.saveBytes", serde_json::json!({"format": format}))?;
+        let bytes = r
+            .get("base64")
+            .and_then(serde_json::Value::as_str)
+            .and_then(gridcraft_engine::io::base64_decode)
+            .ok_or_else(|| "file.saveBytes returned no bytes".to_string())?;
+        let name = match r.get("name").and_then(serde_json::Value::as_str) {
+            Some(n) if !n.trim().is_empty() => n.to_string(),
+            _ => {
+                let title = app.session.active().map(|d| d.display_title()).unwrap_or_else(|| "Book1".into());
+                std::path::Path::new(&title).with_extension(format).to_string_lossy().to_string()
+            }
+        };
+        self.post_save(&name, &bytes)?;
+        Ok(serde_json::json!({"saved": name, "bytes": bytes.len()}))
+    }
 }

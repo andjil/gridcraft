@@ -33,6 +33,9 @@ mod hostmode;
 mod prefs;
 #[cfg(target_arch = "wasm32")]
 mod web;
+// xrm: the frame transport, the command channel and the save confirmations (the xrm fork).
+#[cfg(target_arch = "wasm32")]
+mod xrm_host;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
